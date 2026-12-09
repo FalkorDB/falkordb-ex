@@ -4,11 +4,20 @@ on:
   push:
     branches: ["main", "master"]
   pull_request:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      falkordb_image_tag:
+        description: FalkorDB Docker image tag to test against
+        type: string
+        default: latest
 
 jobs:
   test:
     # Pin 24.04: ubuntu-latest moved to 26.04; older setup-beam pins fail ImageOS=ubuntu26 mapping.
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'schedule' && 30 || 360 }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,9 +51,10 @@ jobs:
 
   integration:
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'schedule' && 30 || 360 }}
     services:
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:${{ inputs.falkordb_image_tag || (github.event_name == 'schedule' && 'edge' || 'latest') }}
         ports:
           - 6379:6379
     steps:
@@ -70,14 +80,47 @@ jobs:
       - name: Wait for FalkorDB
         shell: bash
         run: |
-          for i in {1..60}; do
+          for _ in {1..60}; do
             (echo > /dev/tcp/127.0.0.1/6379) >/dev/null 2>&1 && exit 0
             sleep 1
           done
           echo "FalkorDB did not become ready in time" >&2
           exit 1
 
+      - name: Start Sentinel
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        env:
+          FALKORDB_CONTAINER: ${{ job.services.falkordb.id }}
+        run: |
+          image=$(docker inspect --format '{{.Image}}' "$FALKORDB_CONTAINER")
+          sentinel=$(docker run --detach --network host --entrypoint sh "$image" -c '
+            set -e
+            printf "%s\n" "bind 127.0.0.1" "port 26379" \
+              "sentinel monitor mymaster 127.0.0.1 6379 1" > /tmp/sentinel.conf
+            exec redis-server /tmp/sentinel.conf --sentinel
+          ')
+
+          for _ in {1..30}; do
+            master=$(docker exec "$sentinel" redis-cli -p 26379 --raw SENTINEL GET-MASTER-ADDR-BY-NAME mymaster 2>/dev/null) &&
+              [[ "$master" == $'127.0.0.1\n6379' ]] && exit 0
+            sleep 1
+          done
+          docker logs "$sentinel"
+          echo "Sentinel did not discover FalkorDB in time" >&2
+          exit 1
+
       - name: Run integration tests
         env:
           FALKORDB_RUN_INTEGRATION: "1"
+          FALKORDB_SENTINELS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '127.0.0.1:26379' || '' }}
         run: mix test
+
+  report-scheduled-failure:
+    name: Report scheduled failure
+    needs: [test, integration]
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      issues: write
+    uses: FalkorDB/.github/.github/workflows/report-scheduled-failure.yml@126ec30105d98bdfb62b5631e92aa149fc0e5ad1
+    secrets:
+      DRIVERS_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL }}

@@ -57,6 +57,11 @@ Test coverage includes both fast unit tests and opt-in integration tests:
 - Unit tests cover command dispatch/building, query parameter serialization, compact parser behavior, and schema cache metadata resolution paths.
 - Standalone integration tests cover end-to-end query flow (nodes/edges/paths), temporal values, UDF lifecycle, and indexing/search flows including vector, full-text, and geospatial queries.
 - Sentinel integration tests cover connecting through sentinel and executing graph commands in sentinel mode.
+
+The CI workflow runs all suites, including Sentinel integration, against
+`falkordb/falkordb:edge` every night at 02:00 UTC. Run CI manually with
+`falkordb_image_tag` to test a different tag. Push and pull request runs
+continue to use `falkordb/falkordb:latest` for standalone integration.
 ## Quality checks
 Run local checks:
 ```bash
